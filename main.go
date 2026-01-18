@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -76,13 +75,38 @@ func sendToTelegram(botToken, chatID, message string) error {
 	return nil
 }
 
-// 子线程 worker
-func worker(ctx context.Context, target string, counter *uint64, found chan<- [2]string) {
-	// 预计算比较字符串（避免重复计算）
-	prefixStr := "0x" + target
-	prefixLen := len(prefixStr)
-	suffixLen := len(target)
+// 检查字符串是否有连续 n 个相同字符（从开头或结尾）
+func hasRepeatingChars(s string, count int, checkPrefix bool) bool {
+	if len(s) < count {
+		return false
+	}
 
+	var start int
+	if checkPrefix {
+		// 检查开头（跳过 "0x"）
+		if len(s) >= 2 && s[:2] == "0x" {
+			start = 2
+		}
+	} else {
+		// 检查结尾
+		start = len(s) - count
+	}
+
+	if start < 0 || start+count > len(s) {
+		return false
+	}
+
+	firstChar := s[start]
+	for i := 1; i < count; i++ {
+		if s[start+i] != firstChar {
+			return false
+		}
+	}
+	return true
+}
+
+// 子线程 worker
+func worker(ctx context.Context, count int, counter *uint64, found chan<- [2]string) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -99,11 +123,9 @@ func worker(ctx context.Context, target string, counter *uint64, found chan<- [2
 				continue
 			}
 
-			// 最高性能的字符串比较：同时检查开头和结尾，满足任一即可
-			addrLen := len(addrHex)
-			matched := (addrLen >= prefixLen && addrHex[:prefixLen] == prefixStr) ||
-				(addrLen >= suffixLen && addrHex[addrLen-suffixLen:] == target) ||
-				(strings.HasPrefix(addrHex, "0x8888") && strings.HasSuffix(addrHex, "8888"))
+			// 检查开头或结尾是否有连续相同字符
+			matched := hasRepeatingChars(addrHex, count, true) ||
+				hasRepeatingChars(addrHex, count, false)
 
 			if matched {
 				found <- [2]string{privHex, addrHex}
@@ -115,12 +137,13 @@ func worker(ctx context.Context, target string, counter *uint64, found chan<- [2
 
 func main() {
 	threads := flag.Int("threads", 300, "并行线程数量（建议使用 CPU 核心数）")
-	target := flag.String("target", "88888888", "地址需要匹配的十六进制字符串（不含 0x）")
+	const usage = "连续相同字符的个数（如 8 表示 11111111 或 aaaaaaaa 等）"
+	count := flag.Int("count", 8, usage)
 	reportInterval := flag.Int("report", 20, "每隔 N 秒输出一次进度日志")
 	flag.Parse()
 
 	fmt.Printf("开始进行 EVM 靓号地址暴力搜索...\n")
-	fmt.Printf("目标：地址以 \"0x%s\" 开头 或 \"%s\" 结尾（满足任一即可）\n", *target, *target)
+	fmt.Printf("目标：地址开头或结尾有连续 %d 个相同字符（如 0x11111111... 或 ...aaaaaaaa）\n", *count)
 	fmt.Printf("线程数：%d\n", *threads)
 	fmt.Println("按 Ctrl+C 可随时停止\n")
 
@@ -141,7 +164,7 @@ func main() {
 
 	// 启动 worker
 	for i := 0; i < *threads; i++ {
-		go worker(ctx, *target, &counter, found)
+		go worker(ctx, *count, &counter, found)
 	}
 
 	// 进度日志
